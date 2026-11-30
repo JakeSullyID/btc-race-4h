@@ -1,7 +1,23 @@
-// BTC scalp race — 4h bot (btc-race-4h-20261129-1500)
+// BTC scalp race — 4h bot v2 (btc-race-4h-20261129-1500)
 // Hybrid: a 24h-style dip-buy CORE (the dev-gate engine) + a pace-aware $100 LOT LADDER
 // (the race-window fill engine). Long-only, $1,000 paper, 1-minute bars, Node 22 erasable TS,
 // stdlib only, fully deterministic (no clock, no Date, no Math.random, no env, no network).
+//
+// v2 changes vs v1 (tournament winner X7 — see BUILD-REPORT-v2.md):
+// - Core reserve $200 -> $450 (core buys cash - $450, ~$550): the core is the main source
+//   of worst-slice variance — on a 240-bar window a core firing near the end is flattened
+//   before the bounce completes. A smaller core cuts the worst-slice loss ~$1.90 while the
+//   dev PnL stays > $0.
+// - Core take +4.0% -> +2.5% (the +4% take never fires on dev; +2.5% is the measured
+//   take that still lets the core ride the bounce).
+// - Core min cash $400 -> $650 (core only fires when cash >= $650, matching the $450 reserve).
+// - Ladder pace 7 -> 5 fills per trailing 60 bars and max lots 3 -> 4: the filler is the
+//   price of the 20-trade bar, and pace 5 is the lowest pace that keeps every rolling
+//   240-bar window >= 21 fills (pace 4 drops to 17-18 on quiet windows and FAILS the bar).
+// - Dip threshold stays -15 bps, lot exits stay +20 bps take / 10 bps trail / 30-bar hold
+//   (swept: wider takes, tighter trails, longer holds, $150/$200 lots, lower core
+//   thresholds, 15-min entries, momentum confirmation, vol gates, adaptive pace — all
+//   worse on worst-slice PnL or the dev gate).
 //
 // Key facts that shape the design:
 // - The dev window is 1,440 bars but the RACE window is only 240 bars, and warmup_bars = 0
@@ -14,15 +30,18 @@
 // - Round-trip cost at $100 size is ~15 bps (4 bps fee + 2 bps slippage + ~3 bps impact at
 //   ~637k USDC depth, x2 sides). The only gross edge above that cost is sharp 5-min drops;
 //   everything else is break-even gross minus cost. So the ladder's per-fill loss is
-//   structural (~-$0.05/fill); the design buys the MINIMUM fills needed to clear the bar
-//   (pace 7 per trailing 60 bars -> 26-39 fills per 240-bar window) and lets the CORE carry
+//   structural (~-$0.09/fill); the design buys the MINIMUM fills needed to clear the bar
+//   (pace 5 per trailing 60 bars -> 21-35 fills per 240-bar window) and lets the CORE carry
 //   the dev PnL above $0.
+// - Two dev slices (480-720, 720-960) have ZERO 5-min dips >=15 bps and zero 1-min dips
+//   >=10 bps — no dip signal fires there at all. A dip-only design fails the 20-fill bar
+//   on quiet windows (0 fills). The filler is structurally necessary; pace 5 is the floor.
 // - The 24h swing bot's profile (2 trades / 1,440 bars) FAILS here: it cannot meet the
 //   20-trade bar on a 240-bar window.
 //
 // State lives in module-level variables (the shim's Bot interface has no custom-state slot;
 // this follows the 24h bot's pattern). The EMA here is the plain EMA seeded at the first
-// close — identical to the simulator in sweep.js/scenarios4h.js, so the sim numbers predict
+// close — identical to the simulator in sweep.js/v2-sweep.js, so the sim numbers predict
 // the grade-local numbers exactly.
 
 import { runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
@@ -30,27 +49,27 @@ import { runBars, type Bar, type BarsState, type BuyInput, type SellInput } from
 const SYMBOL = 'CBBTC';
 const ONE_HUNDRED_USD_QUOTE = 100_000_000n; // $100 in quote units (USDC, 6 decimals)
 const SELL_QUOTE = 105_000_000n; // $105: lot-exit sell size (see the buffer note at the lot exit)
-const RESERVE_QUOTE = 200_000_000n; // $200 cash kept for the ladder while the core is active
-const CORE_MIN_CASH_QUOTE = 400_000_000n; // core only fires when cash >= $400
+const RESERVE_QUOTE = 450_000_000n; // $450 cash kept for the ladder while the core is active (v2: was $200)
+const CORE_MIN_CASH_QUOTE = 650_000_000n; // core only fires when cash >= $650 (v2: was $400)
 const MAX_SLIPPAGE_BPS = 200;
 
 // Core (dip-buy) parameters — inherited from the 24h bot, which measured +$20.51 on this
 // kit's dev window with this exact profile.
 const CORE_DIP = 0.018; // >=1.8% dip from trailing 240-bar high
-const CORE_TAKE = 0.04; // +4.0%
+const CORE_TAKE = 0.025; // +2.5% (v2: was +4.0%, which never fires on dev)
 const CORE_TRAIL = 0.015; // -1.5% from peak
 const CORE_STOP = -0.025; // -2.5% hard stop
 const CORE_MAX_HOLD = 720; // bars
 const CORE_COOLDOWN = 60; // bars after a core exit
 const CORE_MIN_HISTORY = 120; // needs >=120 closes before the trailing high means anything
 
-// Ladder parameters — swept in sim.js/sweep.js (see BUILD-REPORT.md).
+// Ladder parameters — swept in v2-sweep.js (see BUILD-REPORT-v2.md).
 const LOT_SIZE_QUOTE = ONE_HUNDRED_USD_QUOTE;
-const MAX_LOTS = 3;
+const MAX_LOTS = 4; // v2: was 3 (more concurrent lots keeps fills up in quiet windows)
 const LOT_TAKE = 0.002; // +20 bps
 const LOT_TRAIL = 0.001; // -10 bps from peak
 const LOT_HOLD = 30; // bars
-const PACE_TARGET = 7; // fills per trailing 60 bars
+const PACE_TARGET = 5; // fills per trailing 60 bars (v2: was 7 — the minimum that stays >=21 fills on every rolling 240-bar window)
 const PACE_WINDOW = 60; // bars
 const DIP5 = -0.0015; // 5-min dip <= -15 bps (dip path)
 const DIP_COOLDOWN = 3; // bars between dip buys
@@ -166,7 +185,7 @@ await runBars({
     for (const lot of lots) if (close > lot.peak) lot.peak = close;
 
     // --- Core entry: >=1.8% dip from the trailing 240-bar high, bounce confirmed by
-    // close > EMA-15 or a positive 15-min return. Buys all cash minus the $200 reserve.
+    // close > EMA-15 or a positive 15-min return. Buys all cash minus the $450 reserve.
     if (core === null && n >= CORE_MIN_HISTORY && seq - lastCoreExit >= CORE_COOLDOWN && state.cash >= CORE_MIN_CASH_QUOTE) {
       let hi = -Infinity;
       for (let j = Math.max(0, n - 240); j < n; j++) if (closes[j] > hi) hi = closes[j];
@@ -182,7 +201,7 @@ await runBars({
       }
     }
 
-    // --- Ladder entry: up to 3 concurrent $100 lots.
+    // --- Ladder entry: up to 4 concurrent $100 lots.
     if (lots.length >= MAX_LOTS) return [];
     if (state.cash < LOT_SIZE_QUOTE) return [];
     while (fillBars.length > 0 && fillBars[0] < seq - PACE_WINDOW) fillBars.shift();
@@ -201,3 +220,4 @@ await runBars({
     return [];
   },
 });
+
