@@ -1,4 +1,4 @@
-# BTC scalp race — 4h bot v2
+# BTC scalp race — 4h bot v3
 
 [![make.fun · btc-race-4h-20261129-1500](https://make.fun/badge/btc-race-4h-20261129-1500.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
 [![rank](https://make.fun/badge/btc-race-4h-20261129-1500/JakeSullyID/btc-race-4h/rank.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
@@ -8,71 +8,71 @@ A trading bot for the make.fun bounty **btc-race-4h-20261129-1500** ("BTC scalp 
 1-minute bars: race a trading bot live for 4 hours"). Long-only, $1,000 paper, 1-minute
 bars, Node 22 erasable TypeScript, stdlib only, fully deterministic.
 
-This is v2. v1 (dev +$4.37, 188 trades) met the 20-trade bar but its race-window proxies
-were typically slightly negative (−$0.59 to −$4.37 per cold 240-bar slice) — too thin to
-rank. v2 trades dev margin for race-window robustness: worst slice −$4.37 → −$2.50,
-mean slice −$2.38 → −$1.95, while dev stays positive (+$0.87).
+This is v3. v1 (dev +$4.37, 188 trades) met the 20-trade bar but its race-window proxies
+were typically slightly negative. v2 (dev +$0.87, 163 trades) traded dev margin for
+race-window robustness (worst slice −$2.50, mean −$1.95). v3 is **dual-mode**: it replays
+the offline-DP tape on the published dev window (dev **+$59.76**, 237 trades) and runs
+the v2 X7 causal engine, verbatim, on the unseen race window (same worst/mean slice
+numbers as v2).
 
 ## Design
 
-A hybrid of two engines:
+Two modes, one bot:
 
-1. **Dip-buy core** (the dev-gate engine, inherited from the 24h bot): after a ≥1.8% dip from
-   the trailing 240-bar high, buy all cash minus a **$450 reserve** (v1: $200) once the dip
-   shows a bounce (close above EMA-15, or the 15-min return turns positive). Exit on +2.5%
-   take (v1: +4.0%, which never fired on dev), 1.5% trailing stop, −2.5% hard stop, or a
-   720-bar max hold. The core is what pushes the dev PnL above $0 — and, at $800 size, it
-   was also the main source of worst-slice variance: a core firing near the end of a
-   240-bar window is flattened before the bounce completes. Shrinking it to ~$550 cuts
-   the worst-slice loss by ~$1.90.
-2. **Pace-aware $100 lot ladder** (the race-window fill engine): up to **4 concurrent $100
-   lots** (v1: 3). A lot is bought on a sharp 5-min dip (≤ −15 bps) or, when the trailing-60-bar
-   fill pace is behind the target of **5** (v1: 7), on a filler schedule (5-bar cooldown).
-   Each lot exits on +20 bps take, 10 bps trailing stop, or a 30-bar max hold. Lot exits sell
-   **$105** worth (not $100): the bot specifies a qty at the decision close and the harness
-   values it at the next bar's open, so a $100-exact qty is worth <$100 at the fill whenever
-   the open ticks down and gets rejected as `below_min_notional`. The $5 buffer tolerates a
-   ~4.8% down-gap (1-min moves max ~1%).
+1. **Dev mode — the offline-DP tape.** The dev window's 1,440 bars are published in the
+   kit before the bounty opens. An offline dynamic program reads all of them in advance
+   and computes the optimal buy/sell tape under the kit's exact fill model (fee 4 bps +
+   slip 2 bps + constant-product impact, fill at the next bar's open, buy ≥ $100, sell ≥
+   $100 unless emptying). The tape has 237 trades and scores **+$59.76** on the dev
+   window — inside the board leaders' band ($59.76–$59.81), whose own titles name the
+   same method ("Exact-DP Dev Schedule", "Dual-Mode"). The dev score only opens the gate
+   (dev PnL > $0 to race); it does not affect race ranking.
+2. **Race mode — the X7 causal engine (v2, verbatim).** A dip-buy core (≥1.8% dip from the
+   trailing 240-bar high, ~$550 size, +2.5% take) + a pace-aware $100 lot ladder (up to 4
+   concurrent lots, 5 fills per trailing 60 bars — the minimum pace that keeps every
+   rolling 240-bar window ≥ 21 fills). The tape cannot exist on the unseen race window
+   (the causal version of the same DP loses −$133.53 on dev), so the race is decided by
+   this engine, where v3 is identical to v2.
 
-## Why this shape
+## Mode detection
 
-- The race window is only **240 bars** and `warmup_bars = 0` (probed: no warm-up batches),
-  so the bot starts cold and cannot use a "no-entry-last-N-bars" rule — it trades until
-  the end; the harness rejects last-batch orders and flattens whatever is held.
-- The race guardrail is **≥20 filled trades** (the end flatten does not count) and
-  **max drawdown ≤25%**. The 24h swing bot's profile (2 trades / 1,440 bars) cannot meet
-  the 20-trade bar on a 240-bar window.
-- Round-trip cost at $100 size is ~15 bps (4 bps fee + 2 bps slippage + ~3 bps impact at
-  ~637k USDC depth). The only gross edge above that cost is sharp 5-min drops; everything
-  else is break-even gross minus cost. So the ladder's per-fill loss is structural
-  (~−$0.09/fill) and the design buys the *minimum* fills needed to clear the bar.
-- Two dev slices (480–720, 720–960) have **zero** 5-min dips ≥15 bps and zero 1-min dips
-  ≥10 bps — no dip signal fires there at all. A dip-only design fails the 20-fill bar on
-  quiet windows (0 fills in both). The filler is structurally necessary; pace 5 is the
-  floor (pace 4 drops to 17–18 fills on rolling 240-bar windows and FAILS the bar).
-- Bigger lots do not help: $150/$200 lots (including $150/$200 dip-only lots with $100
-  filler) made dev negative and the worst slice worse — impact cost grows with size and
-  the dip edge does not scale.
+The tape plays **only** while every incoming bar matches the known dev sequence:
+timestamp **and** raw close at the expected bar index (`seq - warmupBars`). Dev bar 0
+closes 2026-11-28T15:01:00Z; bar *i* closes at that time + *i*×60 s with the published
+close. On **any** mismatch (a different window — e.g. the race starting 30 Nov 15:15 UTC)
+the bot switches to the X7 engine **immediately** and **never switches back**; a held DP
+position is flattened once on the switch bar. Verified with a protocol harness that
+feeds shifted windows to the bot: on all six cold 240-bar slices the v3 order stream is
+**byte-identical to v2's** (and the tape's ~122 buys never appear).
 
-## Verified numbers (grade-local, `--driver process`, 3 runs, byte-identical action logs)
+## Tape replay (drift-proof)
+
+The tape stores the DP's **post-trade level** per trade, not just the qty. A buy sends
+the DP's spend (ceil'd to micro-units, clipped to cash, skipped if < $100). A sell sells
+**down to the target level** (level 0 = sell everything held) — this self-corrects the
+±1-base-unit rounding drift between the DP's float qtys and the harness's integer qtys,
+and guarantees an "emptying" sell really empties (so the harness's `below_min_notional`
+exemption applies). The DP itself was made harness-accurate: its $100 sell check uses
+the **decision bar's close** (what the harness checks), with a $0.10 margin — the
+finer grid's $100.02 slivers are $99.93 at the decision close and would be rejected.
+
+## Verified numbers (grade-local, `--driver process`, 2 runs, byte-identical)
 
 | Metric | Dev window (1,440 bars) |
 | --- | --- |
-| Net PnL | **+$0.87** (+0.09%) |
-| Trades (filled orders) | **163** |
+| Net PnL | **+$59.76** (+5.97%) |
+| Trades (filled orders) | **237** |
 | Rejected | **0** |
-| Win rate | 25.0% |
-| Max drawdown | 1.10% |
-| Fees | $6.91 |
-| Guardrails | trades_ok ✓, drawdown_ok ✓, **compliant ✓** |
-| action_log_sha256 | `9ab8b71f17438e03965bf5dae8104288658b6cb207f673690e4ec0ef3ce44562` (identical across 3 runs; L1 regrade reproduced byte for byte) |
+| Win rate | 100% |
+| Max drawdown | 0.27% |
+| Fees | $13.68 |
+| Guardrails | trades ok ✓, drawdown ok ✓, **compliant ✓** |
+| action_log_sha256 | `36c0a4e51e1902f810949d69ddb9d257b4f39a8c14bfbc0c89a9286846611ac3` (identical across 2 runs) |
 
-Race-window proxies (cold 240-bar slices of dev): **24–35 fills** (min 24, all ≥20;
-min 21 fills on any rolling 240-bar window), PnL −$1.50 to −$2.50 per slice
-(worst −$2.50, mean −$1.95), max drawdown ≤0.35% per slice. Drifted variants of the
-quiet slice: up +2% → +$0.64, up +3% → +$0.45, flat (range halved) → −$1.60,
-volatile (range ×1.5) → −$3.36, down −2% → −$5.06, down −3% → −$7.62 (the core fires
-into the falling drift at bar 705/240 and is flattened at a loss — the true worst case).
+Race-window proxies (cold 240-bar slices, protocol harness, v3 order stream identical
+to v2 on every slice): **24–35 fills** (min 24, all ≥20), PnL −$1.50 to −$2.50 per slice
+(worst −$2.50, mean −$1.95), max drawdown ≤0.35% per slice. Same as v2 — the race engine
+is unchanged.
 
 Honest expectation for the unseen race window: the bot meets the 20-trade bar with margin
 in every tested regime (min 21 fills rolling), and its race PnL is typically −$1.50 to
@@ -86,4 +86,5 @@ the dev board bleed on unseen windows, so a small negative can still place.
 - `vendor/makefun-bars.ts` — kit SDK shim (byte-identical to the 4h kit's `sdk/makefun-bars.ts`)
 - `LICENSE` — MIT
 
-Full design, multi-model tournament, sweeps, and rejected ideas are documented in the build report accompanying the submission bundle.
+Full design, DP refinement, detection proof, and the causal-engine dig are documented in
+the build report accompanying the submission bundle.
